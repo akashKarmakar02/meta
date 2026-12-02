@@ -1,11 +1,11 @@
 # Clerk session recovery
 
-Session recovery is available in **v0.1.0-beta.3** of the independently
-versioned `integrations/clerk` module. Updating the Meta framework or CLI alone
-does not install it. Upgrade from beta.2 in your application directory:
+Session recovery was introduced in **v0.1.0-beta.3** of the independently
+versioned `integrations/clerk` module. Install **v0.1.0-beta.4** from your
+application directory.
 
 ```sh
-go get github.com/akashKarmakar02/meta/integrations/clerk@v0.1.0-beta.3
+go get github.com/akashKarmakar02/meta/integrations/clerk@v0.1.0-beta.4
 go mod tidy
 ```
 
@@ -196,7 +196,6 @@ Create `app/auth/recover/page.svelte`:
 <script lang="ts">
   import ClerkRecovery from '../../../frontend/ClerkRecovery.svelte';
   import { getClerk } from '../../../frontend/clerk-client';
-  import { navigateTo } from '../../../frontend/navigation-pipeline';
 
   let { data } = $props();
 </script>
@@ -204,10 +203,16 @@ Create `app/auth/recover/page.svelte`:
 <ClerkRecovery
   {data}
   {getClerk}
-  onReady={navigateTo}
+  onReady={url => window.location.replace(url)}
   onSignedOut={url => window.location.replace(url)}
 />
 ```
+
+After `/auth/session` returns `204`, `onReady` opens the protected destination
+as a fresh document. This runs the destination's normal boot sequence, including
+any data requests it starts on mount, and replaces the recovery history entry.
+Meta's soft router can still open the recovery page when a protected link
+redirects there.
 
 Use the shared, initialized Clerk instance your application already owns for
 `getClerk`. It must return a promise for an initialized object whose `loaded`
@@ -259,15 +264,71 @@ Call `recoverSession` with explicitly supplied, validated routing data and use
 its `ready`, `signed-out`, or `error` result to update your application's UI.
 No Svelte, Meta router, DOM mutation, or navigation is imported by the helper.
 
-## 4. Preserve sign-in destinations
+## 4. Check the cookie after interactive sign-in
 
-The sign-in URL contains Clerk's documented `redirect_url` parameter. Replace
-a hard-coded `<SignIn forceRedirectUrl="/dashboard" />` with
-`<SignIn fallbackRedirectUrl="/dashboard" />` when you want to honor the intended
-destination. Force redirect props override `redirect_url`; see
-[Clerk's redirect guidance](https://clerk.com/docs/guides/development/customize-redirect-urls).
-Keep Clerk's redirect-origin restrictions configured and do not independently
-redirect to an unvalidated query parameter in application code.
+An OAuth return can reach the application before the browser has a verified
+session cookie. A direct return to the same protected path can then hit the
+recovery loop guard and immediately show **Try again**. To make the cookie
+check automatic, point Clerk's `redirect_url` at the public recovery route and
+carry the original protected destination in `return_to`.
+
+Use a fallback sign-in redirect such as
+`<SignIn fallbackRedirectUrl="/dashboard" />` so Clerk honors `redirect_url`.
+Keep Clerk's redirect-origin restrictions configured.
+[Clerk's redirect guidance](https://clerk.com/docs/guides/development/customize-redirect-urls)
+
+Add `"net/url"` to the loader imports from step 2 and replace its loader
+function with the following. Keep the existing loader binding.
+
+```go
+type ClerkRecoveryData struct {
+    metaclerk.Recovery
+    AfterSignIn bool `json:"afterSignIn"`
+}
+
+func ClerkRecovery(ctx context.Context, route routecontext.Route) (ClerkRecoveryData, error) {
+    data, ok := metaclerk.RecoveryFromContext(ctx)
+    if !ok {
+        return ClerkRecoveryData{}, loader.ErrInvalidInput
+    }
+    signIn, err := url.Parse(data.SignInURL)
+    if err != nil {
+        return ClerkRecoveryData{}, loader.ErrInvalidInput
+    }
+    resume := url.URL{
+        Path: data.RecoveryURL,
+        RawQuery: url.Values{
+            "after_sign_in": {"1"},
+            "return_to":     {data.ReturnTo},
+        }.Encode(),
+    }
+    query := signIn.Query()
+    query.Set("redirect_url", resume.String())
+    signIn.RawQuery = query.Encode()
+    data.SignInURL = signIn.String()
+    return ClerkRecoveryData{Recovery: data, AfterSignIn: route.Query.Get("after_sign_in") == "1"}, nil
+}
+```
+
+In the copied `frontend/clerk-recovery.ts`, remove the
+`signIn.searchParams.set('redirect_url', ...)` call from `recoverSession` so it
+keeps the loader's return URL. Keep the local URL and recursive destination
+checks. In the copied `ClerkRecovery.svelte`, add `afterSignIn: boolean` to the
+`data` prop type and update the result handling.
+
+```ts
+if (result.status === 'ready') await onReady(result.destination);
+else if (result.status === 'signed-out' && !data.afterSignIn) {
+  await onSignedOut(result.signInURL);
+} else {
+  state = 'failed';
+}
+```
+
+The OAuth return starts recovery without `retry=1`, so the page checks the
+cookie on mount. If Clerk reports a signed-out session on that return, show the
+existing retry screen. The `after_sign_in` flag only controls the UI. The
+protected document still requires a verified cookie.
 
 The server retains the requested path and query. HTTP requests do not carry
 fragments; the neutral helper preserves a fragment if its caller supplies one
@@ -279,8 +340,9 @@ outgoing page's URL during mounting.
 
 - Missing cookies cannot prove sign-out: the application cannot read Clerk's
   long-lived, HttpOnly client cookie on its Frontend API domain. The SDK checks
-  that session. A truly signed-out SDK result proceeds to sign-in; a null token,
-  network error, or cookie-check failure remains on retry UI.
+  that session. A truly signed-out SDK result proceeds to sign-in on the initial
+  recovery visit. After an OAuth return, a signed-out SDK result stays on the
+  retry screen, as do a null token, network error, or cookie-check failure.
 - The helper defaults to a 15-second deadline covering SDK initialization,
   refresh, and the cookie probe. It discards late results on timeout/unmount;
   it cannot stop SDK-internal work. Your shared SDK getter must recover from
@@ -290,13 +352,9 @@ outgoing page's URL during mounting.
   `retryRequired`, so the example requires a user action. A successful protected
   request clears it. It is never used to grant authentication. Cookies must
   work for the underlying Clerk session; no cookie means no successful probe.
-- A direct SSR request without a fresh cookie needs a redirect/browser step.
-  It cannot silently become authenticated on the Go server with this pinned
-  SDK. Meta soft navigation can render the recovery page and resume softly
-  through its existing redirect/envelope pipeline; no special link opt-out or
-  router interception is needed. Other application architectures may still
-  require a full document return. Clerk itself may redirect in development,
-  satellite-domain, or synchronization flows.
+- A direct SSR request without a fresh cookie needs the browser recovery step.
+  The example uses a fresh document for the authenticated handoff. Clerk itself
+  may redirect in development, satellite-domain, or synchronization flows.
 - The example shows loading once its component code loads. For initial-document
   feedback before JavaScript downloads, add an application templ layout with
   fallback content and a `noscript` message. This helper is not an initial-load
@@ -315,9 +373,11 @@ navigation and real signed JWT verification, not a live Clerk tenant.
 
 Before deploying an existing application, update the independent integration,
 copy the helper/example, opt in with `RecoveryURL`, mount both public handlers,
-bind the uncached loader, reuse the existing SDK singleton, and review forced
-sign-in redirects. Run `meta generate`, type checks, and `meta build`, and deploy
-the matching server/client assets.
+bind the uncached loader, reuse the existing SDK singleton, and configure the
+sign-in return. In a browser, verify that OAuth returns to recovery, the cookie
+probe returns `204`, and the protected document starts its own data requests
+without a manual reload. Run `meta generate`, type checks, and `meta build`, and
+deploy the matching server/client assets.
 Existing keyed `Config` literals remain compatible; unkeyed literals must be
 updated for the new fields.
 
